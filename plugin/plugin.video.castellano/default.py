@@ -135,7 +135,8 @@ def _headers_string(headers):
     return '&'.join(parts)
 
 
-def _configure_stream_item(li, mime, headers=None, subtitles=None, live=False):
+def _configure_stream_item(li, mime, headers=None, subtitles=None, live=False,
+                           force_engine=None):
     """Applica a un ListItem i settaggi di riproduzione comuni (mime, content
     lookup, motore di riproduzione, header, sottotitoli).
 
@@ -144,6 +145,8 @@ def _configure_stream_item(li, mime, headers=None, subtitles=None, live=False):
           installarlo con inputstreamhelper e, in mancanza, ripiega su
           ffmpegdirect (incluso DASH).
       1 = forza ffmpegdirect.
+    `force_engine` (0/1) sovrascrive l'impostazione per questa riproduzione
+    (es. fallback FAST RTVE che richiede ffmpegdirect).
     `live=True` aggiunge i flag per i flussi in diretta (is_realtime_stream).
     """
     li.setProperty('IsPlayable', 'true')
@@ -160,7 +163,7 @@ def _configure_stream_item(li, mime, headers=None, subtitles=None, live=False):
         return True
 
     file_type = 'mpd' if mime == 'application/dash+xml' else 'hls'
-    engine = _playback_engine()
+    engine = _playback_engine() if force_engine is None else force_engine
 
     # engine automatico: se manca adaptive, prova a installarlo (best-effort)
     if engine == 0 and not _has_adaptive():
@@ -188,12 +191,13 @@ def _configure_stream_item(li, mime, headers=None, subtitles=None, live=False):
 
 
 def play_resolved(stream_url, title='', mime='application/vnd.apple.mpegurl',
-                  headers=None, subtitles=None, live=False):
+                  headers=None, subtitles=None, live=False, force_engine=None):
     """Resolve un flusso e lo passa al player con setResolvedUrl.
 
     Punto di ingresso unico per tutti i canali 'resolver' (Plex, Telemadrid,
     Pluto, RTVE, VOD, TDT): gestisce in modo coerente mime, header, content
     lookup, motore di riproduzione (adaptive/ffmpegdirect) e sottotitoli.
+    `force_engine` (0/1) forza il motore per questa sola riproduzione.
     """
     if not netutil.is_valid_url(stream_url):
         xbmcplugin.endOfDirectory(HANDLE, succeeded=False)
@@ -201,7 +205,7 @@ def play_resolved(stream_url, title='', mime='application/vnd.apple.mpegurl',
         return
     li = xbmcgui.ListItem(label=title, path=stream_url, offscreen=True)
     _configure_stream_item(li, mime, headers=headers, subtitles=subtitles,
-                           live=live)
+                           live=live, force_engine=force_engine)
     xbmcplugin.setResolvedUrl(HANDLE, True, li)
 
 
@@ -244,7 +248,7 @@ def show_main_menu():
     add_dir_item('[COLOR FF33B5E5]Canali TDT (per categoria)[/COLOR]', {'action': 'tdt'})
     add_dir_item('[COLOR FF33B5E5]Pluto TV Spagna[/COLOR]', {'action': 'pluto'})
     add_dir_item('[COLOR FF33B5E5]Plex Spagna[/COLOR]', {'action': 'plex'})
-    add_dir_item('[COLOR FF33B5E5]FAST Spagna (sperimentale)[/COLOR]', {'action': 'samsung'})
+    add_dir_item('[COLOR FF33B5E5]Samsung TV (sperimentale)[/COLOR]', {'action': 'samsung'})
     # --- On-demand (verde) ---
     add_dir_item('[COLOR FF4CAF50]RTVE on-demand (con sottotitoli)[/COLOR]', {'action': 'vod'})
     xbmcplugin.endOfDirectory(HANDLE)
@@ -488,7 +492,7 @@ def play_rtve(channel_id):
     email = ADDON.getSetting('rtve_email').strip()
     password = ADDON.getSetting('rtve_password').strip()
     email, password = rtve.get_credentials(email, password)
-    stream_url = rtve.resolve_stream(channel_id, email, password)
+    stream_url, engine = rtve.resolve_stream(channel_id, email, password)
     if not stream_url:
         # nessun resolver ha funzionato: chiudi la directory per evitare errore
         xbmcplugin.endOfDirectory(HANDLE, succeeded=False)
@@ -505,8 +509,12 @@ def play_rtve(channel_id):
         'Origin': 'https://www.rtve.es',
         'User-Agent': (USER_AGENT),
     }
+    # Il fallback FAST (engine 'ffmpegdirect') ha parametri device nel manifest:
+    # va riprodotto con ffmpegdirect, non con InputStream Adaptive (forza solo
+    # per questa riproduzione, senza cambiare l'impostazione dell'utente).
+    force = 1 if engine == 'ffmpegdirect' else None
     play_resolved(stream_url, mime='application/vnd.apple.mpegurl', headers=hdrs,
-                  live=True)
+                  live=True, force_engine=force)
 
 
 def router():
