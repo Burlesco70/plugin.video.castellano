@@ -65,7 +65,11 @@ RTVE_CHANNELS = [
 # Il valore e' il network_id Ottera: la playlist viene risolta dinamicamente
 # perche' lo stream id cambia nel tempo (gli URL statici scadono con HTTP 400).
 FAST_FALLBACK = {
+    'la-1': '15619',
+    'la-2': '15618',
     'tdp': '15601',
+    '24h': '15621',
+    'clan': '15620',
 }
 
 # Vecchio URL statico, tenuto solo come ultima riserva se la playlist dinamica
