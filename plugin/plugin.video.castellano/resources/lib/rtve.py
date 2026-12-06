@@ -61,9 +61,21 @@ RTVE_CHANNELS = [
 # segnale lineare. La variante e' un HLS diretto con parametri device nel
 # manifest: va riprodotto con ffmpegdirect (non con InputStream Adaptive, che
 # non inoltra i parametri dei segmenti). risolta da Vaquexflix.
+#
+# Il valore e' il network_id Ottera: la playlist viene risolta dinamicamente
+# perche' lo stream id cambia nel tempo (gli URL statici scadono con HTTP 400).
 FAST_FALLBACK = {
+    'tdp': '15601',
+}
+
+# Vecchio URL statico, tenuto solo come ultima riserva se la playlist dinamica
+# non risponde piu' (i segmenti .ts sono comunque non geobloccati).
+FAST_STATIC_FALLBACK = {
     'tdp': 'https://stream.ads.ottera.tv/cl/261205dca0prfhmi4s73a06uj0/1920x1080_4215200_4_f.m3u8?i=475_15601',
 }
+
+# Endpoint playlist Ottera: restituisce i variant HLS correnti per il network.
+FAST_PLAYLIST_URL = 'https://stream.ads.ottera.tv/playlist.m3u8'
 
 # Endpoint di login (best-effort). Se RTVE cambia endpoint, adeguare qui.
 LOGIN_URL = 'https://api.rtve.es/api/login'
@@ -200,6 +212,66 @@ def _candidates(player_id):
     return out
 
 
+def _resolve_fast_variant(network_id):
+    """Ritorna l'URL del variant FAST (1080p) corrente per il network Ottera.
+
+    La playlist `playlist.m3u8?network_id=...` contiene i variant con lo
+    stream id aggiornato: va scelta la banda piu' alta (1080p) e restituita
+    al chiamante, che ne verifica il primo segmento reale.
+    """
+    from urllib.parse import urljoin as _urljoin
+
+    params = {
+        'network_id': str(network_id),
+        'avod': '1',
+        'coppa': '0',
+        'td': '6',
+        'is_lat': 'IT',
+        'dnt': '0',
+        'us_privacy': '1YNN',
+        'did': '0000',
+        'ip': '0.0.0.0',
+        'ua': 'Mozilla',
+        'ifa_type': '0',
+        'app_bundle': 'com.kodi',
+    }
+    try:
+        resp = SESSION.get(
+            FAST_PLAYLIST_URL,
+            params=params,
+            timeout=20,
+            headers={'Referer': 'https://www.rtve.es/'},
+        )
+        resp.raise_for_status()
+        if '#EXTM3U' not in resp.text[:64].upper():
+            return None
+        best_url = None
+        best_bw = -1
+        lines = resp.text.splitlines()
+        for i, line in enumerate(lines):
+            line = line.strip()
+            if not line.startswith('#EXT-X-STREAM-INF'):
+                continue
+            bw = 0
+            for part in line.split(':', 1)[-1].split(','):
+                if part.strip().startswith('BANDWIDTH='):
+                    try:
+                        bw = int(part.split('=', 1)[1].strip())
+                    except ValueError:
+                        bw = 0
+                    break
+            for nxt in lines[i + 1:]:
+                nxt = nxt.strip()
+                if nxt and not nxt.startswith('#'):
+                    if bw > best_bw:
+                        best_bw = bw
+                        best_url = _urljoin(resp.url, nxt)
+                    break
+        return best_url
+    except Exception:
+        return None
+
+
 def _probe_segments(url):
     """True se il manifest HLS e il suo primo segmento video rispondono 200.
 
@@ -280,12 +352,22 @@ def resolve_stream(channel_id, email='', password=''):
             return final, 'hls'
 
     # Fallback FAST non geobloccato (stesso segnale, via Samsung/LG FAST).
+    # Prima la playlist dinamica (stream id sempre valido), poi l'URL statico.
     fast = FAST_FALLBACK.get(slug)
     if fast:
-        ok, final = _probe_segments(fast)
+        dynamic = _resolve_fast_variant(fast)
+        if dynamic:
+            ok, final = _probe_segments(dynamic)
+            if ok:
+                return final, 'ffmpegdirect'
+            # se il probe fallisce ma il manifest risponde, lascio tentare
+            return dynamic, 'ffmpegdirect'
+    static = FAST_STATIC_FALLBACK.get(slug)
+    if static:
+        ok, final = _probe_segments(static)
         if ok:
             return final, 'ffmpegdirect'
         # se il probe fallisce ma il manifest risponde, lascio comunque tentare
-        return fast, 'ffmpegdirect'
+        return static, 'ffmpegdirect'
 
     return None, None
