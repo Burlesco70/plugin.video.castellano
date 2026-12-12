@@ -66,6 +66,9 @@ CHANNELS = [
      'ids': [217743, 309064]},
     {'name': 'Cuatro', 'group': 'Mediaset',
      'logo': 'https://syntorq.com/logos/14b7e255f90b612ef0c03cddd0153228581714b9.webp',
+     # i .ts di questo canale vengono chiusi dal server dopo ~15-25 MB
+     # (20-30 s): i candidati HLS vanno provati prima, .ts solo fallback
+     'prefer_hls': True,
      'ids': [251435]},
     {'name': 'Boing', 'group': 'Mediaset',
      'logo': 'https://i.imgur.com/nUYuCAP.png',
@@ -183,7 +186,7 @@ def _probe_hls(url, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
-    status, data = _fetch(url, timeout=min(8, remaining))
+    status, data = _fetch(url, timeout=min(5, remaining))
     if status not in (200, 206) or not _is_manifest(data):
         return False
     text = data.decode('utf-8', 'ignore')
@@ -193,7 +196,7 @@ def _probe_hls(url, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
-        status, data = _fetch(uri, timeout=min(8, remaining))
+        status, data = _fetch(uri, timeout=min(5, remaining))
         if status not in (200, 206) or not _is_manifest(data):
             return False
         uri = _first_uri(data.decode('utf-8', 'ignore'), uri)
@@ -203,7 +206,7 @@ def _probe_hls(url, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
-    status, data = _fetch(uri, timeout=min(8, remaining), limit=1024,
+    status, data = _fetch(uri, timeout=min(5, remaining), limit=1024,
                           range_header=True)
     return status in (200, 206) and bool(data)
 
@@ -215,7 +218,7 @@ def _probe_candidate(url, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
-    status, data = _fetch(url, timeout=min(6, remaining), limit=1024,
+    status, data = _fetch(url, timeout=min(4, remaining), limit=1024,
                           range_header=True)
     if status not in (200, 206) or not data:
         return None
@@ -252,7 +255,7 @@ def _channel_candidates(channel_id, deadline):
         if url and url not in seen and _candidate_ok(url):
             seen.add(url)
             out.append(url)
-        if len(out) >= 6:  # cap per id: oltre, il probe diventa troppo lento
+        if len(out) >= 10:  # cap per id: oltre, il probe diventa troppo lento
             break
     return out, ''
 
@@ -283,6 +286,10 @@ def resolve(name):
         if not urls:
             last_err = 'nessun candidato valido'
             continue
+        if channel.get('prefer_hls'):
+            # HLS prima (se reggono il probe), .ts grezzi in coda
+            urls = ([u for u in urls if '.m3u8' in urlsplit(u).path.lower()] +
+                    [u for u in urls if '.m3u8' not in urlsplit(u).path.lower()])
         for url in urls:
             if time.monotonic() >= deadline:
                 break
