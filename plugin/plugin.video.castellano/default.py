@@ -464,6 +464,11 @@ def play_privati(name):
         # riproduzione dopo ~20 s se il player riusa l'URL post-redirect;
         # il proxy rifetch l'origine a ogni refresh (token sempre fresco)
         stream_url = privati.start_local_proxy(stream_url)
+    elif kind == 'ts':
+        # fallback .ts grezzo: i panel chiudono la connessione dopo
+        # ~15-45 s; il proxy locale si riconnette da solo al live edge
+        # invece di far cadere la riproduzione
+        stream_url = privati.start_local_proxy(stream_url, mode='ts')
     play_resolved(stream_url, mime=netutil.guess_mime(stream_url),
                   headers=hdrs, live=True, force_engine=force)
 

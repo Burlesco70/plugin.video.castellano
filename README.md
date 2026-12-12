@@ -132,7 +132,12 @@ Il token è salvato solo nelle tue impostazioni Kodi (non nello zip).
   stream dei titolari. Possono non partire, cambiare host o sparire;
   molti sono in chiaro (`http://` con credenziali nel percorso). Nessun
   account/DRM viene aggirato. Se la fonte smette di rispondere, la voce
-  va semplicemente ignorata/rimossa.
+  va semplicemente ignorata/rimossa. Nota tecnica: i panel chiudono gli
+  stream `.ts` grezzi dopo ~15-45 s e gli HLS con redirect auth/token
+  dopo ~20 s; il resolver prova quindi per primi gli HLS (gemello
+  `.m3u8` di ogni `.ts`) tramite un proxy locale di refresh su
+  127.0.0.1, e usa la stessa proxy con riconnessione automatica per i
+  `.ts` di riserva.
 - **Geoblock**: alcuni contenuti spagnoli sono visibili solo da rete spagnola.
   I canali live RTVE e Pluto risolvono gli stream con gli header corretti e
   risultano riproducibili anche dall'estero; altri potrebbero non partire.

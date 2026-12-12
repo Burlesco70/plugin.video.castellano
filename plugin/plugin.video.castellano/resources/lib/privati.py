@@ -25,11 +25,12 @@ l'hostname. Nessun import xbmc*: il modulo e' testabile fuori da Kodi.
 
 import ipaddress
 import json
+import re
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 
@@ -42,8 +43,16 @@ API_BASE = 'https://syntorq.com/api/channels/stream/%s'
 UA = ('Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36')
 
-# secondi massimi per la risoluzione di un canale (API + probe candidati)
-RESOLVE_DEADLINE = 15
+# budget totale per la risoluzione di un canale (API + probe candidati)
+RESOLVE_DEADLINE = 40
+# budget per SINGOLO candidato: un host morto/lento non deve poter
+# bruciare l'intera deadline impedendo di raggiungere i fallback
+# (era il bug di Cuatro in v1.2.4/1.2.5: 5 HLS lenti esaurivano i 15 s
+# prima del .ts che rispondeva in 0,5 s)
+PROBE_BUDGET = 5
+# secondi massimi spesi nella fase HLS di un singolo id prima di
+# passare ai .ts dello stesso id
+HLS_PHASE_BUDGET = 12
 
 # canale: nome pulito (senza simboli del catalogo), gruppo, logo e id
 # candidati in ordine di preferenza (verifiche con /api/search + probe;
@@ -51,8 +60,6 @@ RESOLVE_DEADLINE = 15
 CHANNELS = [
     {'name': 'Antena 3', 'group': 'Atresmedia',
      'logo': 'https://upload.wikimedia.org/wikipedia/commons/thumb/8/89/Logo_Antena_3_2025_%28Naranja%29.svg/960px-Logo_Antena_3_2025_%28Naranja%29.svg.png',
-     # prima i candidati .ts (player nativo, fluidi; 217099 e' molto
-     # piu' veloce del panel HLS di 250091, che laggava), HLS in coda
      'ids': [217099, 312649, 250091, 312618]},
     {'name': 'La Sexta', 'group': 'Atresmedia',
      'logo': 'https://i.imgur.com/aKV5voq.png',
@@ -71,9 +78,9 @@ CHANNELS = [
      'ids': [217743, 309064]},
     {'name': 'Cuatro', 'group': 'Mediaset',
      'logo': 'https://syntorq.com/logos/14b7e255f90b612ef0c03cddd0153228581714b9.webp',
-     # i .ts di questo canale vengono chiusi dal server dopo ~15-25 MB
-     # (20-30 s): i candidati HLS vanno provati prima, .ts solo fallback
-     'prefer_hls': True,
+     # HLS (inclusi i gemelli .m3u8 dei .ts) provati per primi da
+     # resolve() per tutti i canali: i .ts grezzi vengono chiusi dai
+     # panel dopo ~15-45 s, gli HLS via proxy di refresh reggono
      'ids': [251435]},
     {'name': 'Boing', 'group': 'Mediaset',
      'logo': 'https://i.imgur.com/nUYuCAP.png',
@@ -130,7 +137,12 @@ def _candidate_ok(url):
 
 def _fetch(url, timeout, limit=65536, range_header=False):
     """GET con UA Android (niente retry: il probe deve essere rapido).
-    Ritorna (status, bytes) letti fino a `limit`, o (None, b'') su errore."""
+    Ritorna (status, bytes, url_finale) letti fino a `limit`, o
+    (None, b'', url) su errore. `url_finale` e' l'URL DOPO i redirect:
+    i panel con redirect auth/token spostano la playlist sotto un
+    altro path (es. /auth/<token>/x.m3u8) e i segmenti relativi vanno
+    risolti contro QUELLO, non contro l'origine (contro l'origine:
+    404/403; verificato su camps.ink/dnsvod, 2026-12-12)."""
     headers = {'User-Agent': UA}
     if range_header:
         headers['Range'] = 'bytes=0-%d' % (limit - 1)
@@ -138,10 +150,10 @@ def _fetch(url, timeout, limit=65536, range_header=False):
         resp = netutil.request('GET', url, headers=headers, timeout=timeout,
                                retries=0, stream=True)
     except Exception:
-        return None, b''
+        return None, b'', url
     try:
         if resp.status_code not in (200, 206):
-            return resp.status_code, b''
+            return resp.status_code, b'', resp.url or url
         # lettura limitata a chunk: MAI resp.content sugli stream live
         # (i feed .ts sono infiniti e lo scaricherebbero tutto)
         chunks = []
@@ -153,9 +165,9 @@ def _fetch(url, timeout, limit=65536, range_header=False):
             total += len(chunk)
             if total >= limit:
                 break
-        return resp.status_code, b''.join(chunks)[:limit]
+        return resp.status_code, b''.join(chunks)[:limit], resp.url or url
     except Exception:
-        return None, b''
+        return None, b'', url
     finally:
         try:
             resp.close()
@@ -187,55 +199,82 @@ def _first_uri(playlist_text, base_url):
 def _probe_hls(url, deadline):
     """True se il manifest risponde ed e' raggiungibile il primo
     segmento reale (come rtve._probe_segments): segue al massimo un
-    livello variant (master -> media playlist)."""
+    livello variant (master -> media playlist). Gli URI relativi sono
+    risolti contro l'URL finale post-redirect (vedi _fetch): contro
+    l'origine i segmenti dei panel auth/token danno 404/403. Il
+    segmento e' provato SENZA Range: alcuni panel lo rifiutano o
+    rispondono 206 con corpi non utilizzabili dal probe."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
-    status, data = _fetch(url, timeout=min(5, remaining))
+    status, data, final_url = _fetch(url, timeout=min(3, remaining))
     if status not in (200, 206) or not _is_manifest(data):
         return False
     text = data.decode('utf-8', 'ignore')
-    uri = _first_uri(text, url)
+    uri = _first_uri(text, final_url)
     if uri and '.m3u8' in urlsplit(uri).path.lower():
         # master playlist: scendi nella prima variante
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
-        status, data = _fetch(uri, timeout=min(5, remaining))
+        status, data, final_url = _fetch(uri, timeout=min(3, remaining))
         if status not in (200, 206) or not _is_manifest(data):
             return False
-        uri = _first_uri(data.decode('utf-8', 'ignore'), uri)
-        url = uri
+        uri = _first_uri(data.decode('utf-8', 'ignore'), final_url)
     if not uri:
         return False
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
-    status, data = _fetch(uri, timeout=min(5, remaining), limit=1024,
-                          range_header=True)
-    return status in (200, 206) and bool(data)
+    status, data = _fetch(uri, timeout=min(3, remaining), limit=65536)[:2]
+    if status not in (200, 206) or not data:
+        return False
+    # un segmento .ts deve avere la sync TS; altri tipi (fMP4 ecc.)
+    # si accettano sulla base dei byte ricevuti
+    if urlsplit(uri).path.lower().endswith('.ts') and len(data) >= 377:
+        return _is_ts(data)
+    return True
 
 
 def _probe_candidate(url, deadline):
     """Classifica un candidato: 'hls', 'ts' o None (non riproducibile).
     Un URL .ts puo' restituire in realta' un manifest: in tal caso vale
-    come HLS (stesso trucco di Vaqueflix ``_probe_ts_or_manifest``)."""
+    come HLS (stesso trucco di Vaqueflix ``_probe_ts_or_manifest``).
+    Per gli .m3u8 si va dritti al probe HLS completo (niente Range sul
+    manifest: puo' troncarlo o farlo rifiutare dal panel)."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
-    status, data = _fetch(url, timeout=min(4, remaining), limit=1024,
-                          range_header=True)
+    if '.m3u8' in urlsplit(url).path.lower():
+        return 'hls' if _probe_hls(url, deadline) else None
+    status, data = _fetch(url, timeout=min(3, remaining), limit=1024,
+                          range_header=True)[:2]
     if status not in (200, 206) or not data:
         return None
     if _is_manifest(data):
         return 'hls' if _probe_hls(url, deadline) else None
     if _is_ts(data):
         return 'ts'
-    # un .m3u8 puo' non iniziare con #EXTM3U nel primo byte per colpa del
-    # Range: riprova col probe HLS completo prima di scartarlo
-    if '.m3u8' in urlsplit(url).path.lower() and _probe_hls(url, deadline):
-        return 'hls'
     return None
+
+
+def _twin_url(url):
+    """Gemello Xtream .ts<->.m3u8 dello stesso URL (stesso path con
+    estensione scambiata, query conservata), o '' se non applicabile.
+    I panel Xtream servono lo stesso canale su entrambi gli endpoint:
+    il .m3u8 (via proxy di refresh) resta su oltre 100 s, il .ts grezzo
+    viene chiuso dal server dopo ~15-45 s / 10-40 MB (misurato su
+    Telecinco e Cuatro, 2026-12-12)."""
+    parts = urlsplit(url)
+    path = parts.path.lower()
+    if path.endswith('.ts'):
+        new_path = parts.path[:-3] + '.m3u8'
+    elif path.endswith('.m3u8'):
+        new_path = parts.path[:-5] + '.ts'
+    else:
+        return ''
+    return urlunsplit((parts.scheme, parts.netloc, new_path,
+                       parts.query, parts.fragment))
 
 
 def _channel_candidates(channel_id, deadline):
@@ -262,7 +301,20 @@ def _channel_candidates(channel_id, deadline):
             out.append(url)
         if len(out) >= 10:  # cap per id: oltre, il probe diventa troppo lento
             break
-    return out, ''
+    # gemelli .ts<->.m3u8: aggiungi per ogni candidato anche l'endpoint
+    # gemello (se non gia' presente), subito dopo l'originale
+    expanded, keys = [], set()
+    for url in out:
+        for cand in (url, _twin_url(url)):
+            if not cand:
+                continue
+            p = urlsplit(cand)
+            key = (p.netloc, re.sub(r'\.(ts|m3u8)$', '', p.path.lower()),
+                   p.query)
+            if key not in keys:
+                keys.add(key)
+                expanded.append(cand)
+    return expanded, ''
 
 
 # ---------------------------------------------------------------------------
@@ -282,13 +334,18 @@ def _channel_candidates(channel_id, deadline):
 _ACTIVE_PROXY = []  # [server] al massimo uno attivo per volta
 
 
+_URI_ATTR = re.compile(r'URI="([^"]+)"')
+
+
 class _RefreshProxy(object):
-    def __init__(self, origin_url):
+    def __init__(self, origin_url, mode='hls'):
         self.origin = origin_url
+        self.mode = mode  # 'hls': refresh playlist; 'ts': stream con riconnessione
         self.resources = {}  # token -> (url_assoluto, kind)
         self.lock = threading.Lock()
         self.server = None
         self.port = 0
+        self.stop_event = threading.Event()
 
     # -- registrazione risorse -------------------------------------------
     def _register(self, url, kind):
@@ -297,18 +354,26 @@ class _RefreshProxy(object):
             self.resources[token] = (url, kind)
         return token
 
+    def _local_url(self, absolute):
+        if '.m3u8' in urlsplit(absolute).path.lower():
+            token = self._register(absolute, 'variant')
+            return 'http://127.0.0.1:%d/v/%s.m3u8' % (self.port, token)
+        token = self._register(absolute, 'segment')
+        return 'http://127.0.0.1:%d/s/%s.ts' % (self.port, token)
+
     def _rewrite_playlist(self, text, base_url):
         out = []
         for line in text.splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith('#'):
-                absolute = urljoin(base_url, stripped)
-                if '.m3u8' in urlsplit(absolute).path.lower():
-                    token = self._register(absolute, 'variant')
-                    line = 'http://127.0.0.1:%d/v/%s.m3u8' % (self.port, token)
-                else:
-                    token = self._register(absolute, 'segment')
-                    line = 'http://127.0.0.1:%d/s/%s.ts' % (self.port, token)
+                line = self._local_url(urljoin(base_url, stripped))
+            elif 'URI="' in line:
+                # tag con URI (EXT-X-KEY/MAP/MEDIA/I-FRAME-STREAM-INF):
+                # valgono le stesse regole (token/key a vita breve sui
+                # panel auth) -> riscrivi anche gli attributi URI
+                line = _URI_ATTR.sub(
+                    lambda m: 'URI="%s"' % self._local_url(
+                        urljoin(base_url, m.group(1))), line)
             out.append(line)
         return '\n'.join(out)
 
@@ -322,14 +387,84 @@ class _RefreshProxy(object):
             return resp.status_code if resp.status_code != 200 else 502, ''
         return 200, self._rewrite_playlist(resp.text, resp.url)
 
+    def _fetch_variant(self, url):
+        """Playlist variante registrata: se il suo token auth e' scaduto
+        (404), riparti dall'origine: master fresco -> prima variante."""
+        code, text = self._fetch_playlist(url)
+        if code == 200:
+            return code, text
+        try:
+            resp = requests.get(self.origin, headers={'User-Agent': UA},
+                                timeout=10)
+        except Exception:
+            return code, ''
+        if resp.status_code != 200 or '#EXTM3U' not in resp.text:
+            return resp.status_code if resp.status_code != 200 else 502, ''
+        uri = _first_uri(resp.text, resp.url)
+        if uri and '.m3u8' in urlsplit(uri).path.lower():
+            return self._fetch_playlist(uri)
+        return 200, self._rewrite_playlist(resp.text, resp.url)
+
     def _fetch_segment(self, url):
         try:
-            resp = requests.get(url, headers={'User-Agent': UA}, timeout=15)
+            resp = requests.get(url, headers={'User-Agent': UA}, timeout=15,
+                                stream=True)
         except Exception:
             return 502, b''
         if resp.status_code != 200:
+            resp.close()
             return resp.status_code, b''
-        return 200, resp.content[:64 * 1024 * 1024]
+        try:
+            chunks, total = [], 0
+            for chunk in resp.iter_content(65536):
+                if chunk:
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= 64 * 1024 * 1024:
+                        break
+            return 200, b''.join(chunks)
+        except Exception:
+            return 502, b''
+        finally:
+            resp.close()
+
+    def _stream_ts(self, url, write):
+        """Stream .ts grezzo con riconnessione: i panel chiudono la
+        connessione dopo ~15-45 s (10-40 MB); una nuova GET riparte
+        subito dal live edge, quindi si riapre e si continua a servire
+        il client finche' non chiude lui (o il proxy viene fermato).
+        `write(chunk)` ritorna False se il client e' andato via."""
+        empty_rounds = 0
+        while not self.stop_event.is_set() and empty_rounds < 10:
+            try:
+                resp = requests.get(url, headers={'User-Agent': UA},
+                                    timeout=(10, 30), stream=True)
+            except Exception:
+                empty_rounds += 1
+                time.sleep(1)
+                continue
+            if resp.status_code != 200:
+                resp.close()
+                empty_rounds += 1
+                time.sleep(1)
+                continue
+            got = 0
+            try:
+                for chunk in resp.iter_content(65536):
+                    if not chunk:
+                        continue
+                    got += len(chunk)
+                    if not write(chunk) or self.stop_event.is_set():
+                        return
+            except Exception:
+                pass
+            finally:
+                resp.close()
+            if got:
+                empty_rounds = 0  # chiusura "normale" del panel: reconnect
+            else:
+                empty_rounds += 1
+                time.sleep(1)
 
     # -- avvio -------------------------------------------------------------
     def start(self):
@@ -396,8 +531,28 @@ class _RefreshProxy(object):
                 if url is None:
                     self._send(404)
                     return
+                if kind == 'ts':
+                    # .ts grezzo: intestazioni SENZA Content-Length, poi
+                    # stream continuo con riconnessioni lato proxy
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'video/mp2t')
+                    self.send_header('Connection', 'close')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.end_headers()
+                    self.close_connection = True
+
+                    def _write(chunk):
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                            return True
+                        except (BrokenPipeError, ConnectionResetError,
+                                OSError):
+                            return False
+                    proxy._stream_ts(url, _write)
+                    return
                 if kind == 'variant':
-                    code, text = proxy._fetch_playlist(url)
+                    code, text = proxy._fetch_variant(url)
                     self._send(code, text.encode('utf-8'),
                                'application/vnd.apple.mpegurl')
                     return
@@ -430,10 +585,14 @@ class _RefreshProxy(object):
         thread = threading.Thread(target=self.server.serve_forever)
         thread.daemon = True
         thread.start()
+        if self.mode == 'ts':
+            token = self._register(self.origin, 'ts')
+            return 'http://127.0.0.1:%d/t/%s.ts' % (self.port, token)
         token = self._register(self.origin, 'playlist')
         return 'http://127.0.0.1:%d/p/%s.m3u8' % (self.port, token)
 
     def stop(self):
+        self.stop_event.set()
         try:
             if self.server is not None:
                 self.server.shutdown()
@@ -442,13 +601,15 @@ class _RefreshProxy(object):
             pass
 
 
-def start_local_proxy(origin_url):
-    """Avvia (sostituendo l'eventuale precedente) il proxy di refresh per
-    una playlist HLS e ritorna l'URL locale da passare al player."""
+def start_local_proxy(origin_url, mode='hls'):
+    """Avvia (sostituendo l'eventuale precedente) il proxy locale e
+    ritorna l'URL da passare al player: mode='hls' (default) = proxy di
+    refresh playlist per HLS con redirect auth/token; mode='ts' =
+    stream .ts con riconnessione automatica quando il panel chiude."""
     global _ACTIVE_PROXY
     for old in _ACTIVE_PROXY:
         old.stop()
-    proxy = _RefreshProxy(origin_url)
+    proxy = _RefreshProxy(origin_url, mode=mode)
     local_url = proxy.start()
     _ACTIVE_PROXY = [proxy]
     return local_url
@@ -480,15 +641,26 @@ def resolve(name):
         if not urls:
             last_err = 'nessun candidato valido'
             continue
-        if channel.get('prefer_hls'):
-            # HLS prima (se reggono il probe), .ts grezzi in coda
-            urls = ([u for u in urls if '.m3u8' in urlsplit(u).path.lower()] +
-                    [u for u in urls if '.m3u8' not in urlsplit(u).path.lower()])
-        for url in urls:
-            if time.monotonic() >= deadline:
-                break
+        # Ordine di prova per questo id: prima TUTTI gli HLS (inclusi i
+        # gemelli .m3u8 dei .ts: i .ts grezzi vengono chiusi dai panel
+        # dopo ~15-45 s, gli HLS via proxy di refresh reggono), con un
+        # budget per candidato e per fase; poi i .ts come fallback
+        # (proxy di riconnessione in play_privati). Il budget per
+        # candidato impedisce a un host lento/morto di consumare tutta
+        # la deadline e di escludere i fallback successivi.
+        def _is_hls(u):
+            return '.m3u8' in urlsplit(u).path.lower()
+        ordered = [u for u in urls if _is_hls(u)]
+        hls_deadline = min(deadline, time.monotonic() + HLS_PHASE_BUDGET)
+        ordered += [u for u in urls if not _is_hls(u)]
+        for url in ordered:
+            now = time.monotonic()
+            phase_end = hls_deadline if _is_hls(url) else deadline
+            if now >= phase_end or now >= deadline:
+                continue
             tried_hosts.append(_host(url))
-            kind = _probe_candidate(url, deadline)
+            kind = _probe_candidate(url, min(phase_end,
+                                             now + PROBE_BUDGET))
             if kind:
                 return url, kind, ''
         last_err = 'nessun candidato raggiungibile (%s)' % (
