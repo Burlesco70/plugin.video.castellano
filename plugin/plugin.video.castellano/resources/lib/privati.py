@@ -25,8 +25,13 @@ l'hostname. Nessun import xbmc*: il modulo e' testabile fuori da Kodi.
 
 import ipaddress
 import json
+import threading
 import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urljoin, urlsplit
+
+import requests
 
 import netutil
 
@@ -258,6 +263,195 @@ def _channel_candidates(channel_id, deadline):
         if len(out) >= 10:  # cap per id: oltre, il probe diventa troppo lento
             break
     return out, ''
+
+
+# ---------------------------------------------------------------------------
+# Proxy locale di refresh per le playlist HLS con redirect "auth/token".
+#
+# Alcuni panel (es. dnsvod per Cuatro) rispondono alla playlist con un
+# redirect a un URL /auth/...?token=... a vita breve: i player seguono il
+# redirect e riusano quell'URL per il refresh periodico, che dopo ~20 s
+# va in 404 e la riproduzione si chiude a fine finestra DVR. Rifetchando
+# invece l'URL ORIGINE a ogni richiesta di playlist si ottiene un token
+# nuovo ogni volta (verificato: refresh manuali OK oltre 100 s).
+# Il proxy sta in ascolto solo su 127.0.0.1, espone token opachi casuali
+# e riscrive gli URL di segmenti/varianti verso se stesso; nessun relay
+# arbitrario: gli upstream sono solo quelli restituiti dal resolver qui.
+# ---------------------------------------------------------------------------
+
+_ACTIVE_PROXY = []  # [server] al massimo uno attivo per volta
+
+
+class _RefreshProxy(object):
+    def __init__(self, origin_url):
+        self.origin = origin_url
+        self.resources = {}  # token -> (url_assoluto, kind)
+        self.lock = threading.Lock()
+        self.server = None
+        self.port = 0
+
+    # -- registrazione risorse -------------------------------------------
+    def _register(self, url, kind):
+        token = uuid.uuid4().hex
+        with self.lock:
+            self.resources[token] = (url, kind)
+        return token
+
+    def _rewrite_playlist(self, text, base_url):
+        out = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith('#'):
+                absolute = urljoin(base_url, stripped)
+                if '.m3u8' in urlsplit(absolute).path.lower():
+                    token = self._register(absolute, 'variant')
+                    line = 'http://127.0.0.1:%d/v/%s.m3u8' % (self.port, token)
+                else:
+                    token = self._register(absolute, 'segment')
+                    line = 'http://127.0.0.1:%d/s/%s.ts' % (self.port, token)
+            out.append(line)
+        return '\n'.join(out)
+
+    def _fetch_playlist(self, url):
+        """GET dell'URL origine (redirect seguiti): (status, testo_riscritto)."""
+        try:
+            resp = requests.get(url, headers={'User-Agent': UA}, timeout=10)
+        except Exception:
+            return 502, ''
+        if resp.status_code != 200 or '#EXTM3U' not in resp.text:
+            return resp.status_code if resp.status_code != 200 else 502, ''
+        return 200, self._rewrite_playlist(resp.text, resp.url)
+
+    def _fetch_segment(self, url):
+        try:
+            resp = requests.get(url, headers={'User-Agent': UA}, timeout=15)
+        except Exception:
+            return 502, b''
+        if resp.status_code != 200:
+            return resp.status_code, b''
+        return 200, resp.content[:64 * 1024 * 1024]
+
+    # -- avvio -------------------------------------------------------------
+    def start(self):
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, body=b'', ctype='application/octet-stream',
+                      extra=None):
+                self.send_response(code)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Connection', 'close')
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if self.command != 'HEAD' and body:
+                    try:
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                self.close_connection = True
+
+            def _parts(self):
+                path = urlsplit(self.path).path.strip('/')
+                bits = path.split('/')
+                if len(bits) == 2:
+                    token = bits[1].rsplit('.', 1)[0]
+                    return bits[0], token
+                return None, None
+
+            def _resource(self):
+                kind_prefix, token = self._parts()
+                if token is None:
+                    return None, None, None
+                with proxy.lock:
+                    res = proxy.resources.get(token)
+                if res is None:
+                    return kind_prefix, None, None
+                return kind_prefix, res[0], res[1]
+
+            def do_HEAD(self):
+                prefix, _url, kind = self._resource()
+                if kind is None and prefix != 'p':
+                    self._send(404)
+                    return
+                ctype = ('application/vnd.apple.mpegurl' if prefix in ('p', 'v')
+                         else 'video/mp2t')
+                self._send(200, b'', ctype)
+
+            def do_GET(self):
+                prefix, url, kind = self._resource()
+                if prefix == 'p':
+                    # la playlist "radice": fetch SEMPRE dall'origine,
+                    # cosi' il redirect auth/token e' fresco a ogni refresh
+                    code, text = proxy._fetch_playlist(proxy.origin)
+                    self._send(code, text.encode('utf-8'),
+                               'application/vnd.apple.mpegurl')
+                    return
+                if url is None:
+                    self._send(404)
+                    return
+                if kind == 'variant':
+                    code, text = proxy._fetch_playlist(url)
+                    self._send(code, text.encode('utf-8'),
+                               'application/vnd.apple.mpegurl')
+                    return
+                code, body = proxy._fetch_segment(url)
+                if code != 200:
+                    self._send(code)
+                    return
+                range_h = self.headers.get('Range', '')
+                if range_h.startswith('bytes='):
+                    try:
+                        start_s, end_s = range_h[6:].split('-', 1)
+                        start = int(start_s or 0)
+                        end = int(end_s) if end_s else len(body) - 1
+                    except Exception:
+                        start, end = 0, len(body) - 1
+                    end = min(end, len(body) - 1)
+                    if start > end:
+                        self._send(416)
+                        return
+                    chunk = body[start:end + 1]
+                    self._send(206, chunk, 'video/mp2t', {
+                        'Content-Range': 'bytes %d-%d/%d' % (start, end, len(body)),
+                        'Accept-Ranges': 'bytes'})
+                    return
+                self._send(200, body, 'video/mp2t', {'Accept-Ranges': 'bytes'})
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        thread = threading.Thread(target=self.server.serve_forever)
+        thread.daemon = True
+        thread.start()
+        token = self._register(self.origin, 'playlist')
+        return 'http://127.0.0.1:%d/p/%s.m3u8' % (self.port, token)
+
+    def stop(self):
+        try:
+            if self.server is not None:
+                self.server.shutdown()
+                self.server.server_close()
+        except Exception:
+            pass
+
+
+def start_local_proxy(origin_url):
+    """Avvia (sostituendo l'eventuale precedente) il proxy di refresh per
+    una playlist HLS e ritorna l'URL locale da passare al player."""
+    global _ACTIVE_PROXY
+    for old in _ACTIVE_PROXY:
+        old.stop()
+    proxy = _RefreshProxy(origin_url)
+    local_url = proxy.start()
+    _ACTIVE_PROXY = [proxy]
+    return local_url
 
 
 def resolve(name):

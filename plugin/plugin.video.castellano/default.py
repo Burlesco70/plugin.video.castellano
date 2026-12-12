@@ -459,6 +459,11 @@ def play_privati(name):
     # lo User-Agent Android aggiunto col suffisso pipe.
     hdrs = {'User-Agent': privati.UA}
     force = 1 if kind == 'hls' else None
+    if kind == 'hls':
+        # proxy di refresh: i panel con redirect auth/token chiudono la
+        # riproduzione dopo ~20 s se il player riusa l'URL post-redirect;
+        # il proxy rifetch l'origine a ogni refresh (token sempre fresco)
+        stream_url = privati.start_local_proxy(stream_url)
     play_resolved(stream_url, mime=netutil.guess_mime(stream_url),
                   headers=hdrs, live=True, force_engine=force)
 
