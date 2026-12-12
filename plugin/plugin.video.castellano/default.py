@@ -27,6 +27,7 @@ Menu:
 
 import os
 import sys
+import unicodedata
 import urllib.parse
 
 import xbmc
@@ -50,6 +51,7 @@ import pluto
 import samsung
 import plex
 import telemadrid
+import privati
 import netutil
 BASE_URL = sys.argv[0]
 HANDLE = int(sys.argv[1])
@@ -157,7 +159,17 @@ def _configure_stream_item(li, mime, headers=None, subtitles=None, live=False,
     hs = _headers_string(headers)
 
     if not is_manifest:
-        # stream non-manifest: nessun inputstream, gestisce Kodi nativamente
+        # stream non-manifest (es. MPEG-TS grezzo): nessun inputstream,
+        # gestisce Kodi nativamente. Gli header, se presenti e se il
+        # ListItem ha gia' un path (play_resolved), vanno aggiunti col
+        # suffisso pipe di Kodi (pattern usato anche da Vaqueflix).
+        if hs:
+            try:
+                path = li.getPath()
+                if path and '|' not in path:
+                    li.setPath(path + '|' + hs)
+            except Exception:
+                pass
         if subtitles:
             li.setSubtitles(subtitles)
         return True
@@ -245,12 +257,15 @@ def add_video_item(title, url, icon=None, fanart=None, plot='', mode='direct',
 def show_main_menu():
     # --- TV in diretta (azzurro) ---
     add_dir_item('[COLOR FF33B5E5]Canali RTVE in diretta[/COLOR]', {'action': 'rtve'})
+    add_dir_item('[COLOR FF33B5E5]Canali privati Spagna (sperimentale)[/COLOR]', {'action': 'privati'})
     add_dir_item('[COLOR FF33B5E5]Canali TDT (per categoria)[/COLOR]', {'action': 'tdt'})
     add_dir_item('[COLOR FF33B5E5]Pluto TV Spagna[/COLOR]', {'action': 'pluto'})
     add_dir_item('[COLOR FF33B5E5]Plex Spagna[/COLOR]', {'action': 'plex'})
     add_dir_item('[COLOR FF33B5E5]Samsung TV (sperimentale)[/COLOR]', {'action': 'samsung'})
     # --- On-demand (verde) ---
     add_dir_item('[COLOR FF4CAF50]RTVE on-demand (con sottotitoli)[/COLOR]', {'action': 'vod'})
+    # --- Ricerca globale per nome (ultima voce) ---
+    add_dir_item('[COLOR FFFFFFFF]Cerca un canale[/COLOR]', {'action': 'search'})
     xbmcplugin.endOfDirectory(HANDLE)
 
 
@@ -405,6 +420,49 @@ def play_plex(key):
                   headers=plex.headers_string(), live=True)
 
 
+def show_privati_groups():
+    for g in ('Atresmedia', 'Mediaset'):
+        if any(ch['group'] == g for ch in privati.get_channels()):
+            add_dir_item(g, {'action': 'privati_group', 'group': g})
+    xbmcplugin.endOfDirectory(HANDLE)
+
+
+def show_privati_group(group):
+    for ch in privati.get_channels():
+        if ch['group'] != group:
+            continue
+        add_video_item(
+            ch['name'],
+            build_url({'action': 'play_privati', 'name': ch['name']}),
+            icon=ch.get('logo') or None,
+            plot=('Canale %s in diretta (SPERIMENTALE): stream risolto a '
+                  'runtime da fonte di terze parti non ufficiale, '
+                  'disponibilita variabile.' % group),
+            mode='resolver',
+        )
+    xbmcplugin.endOfDirectory(HANDLE)
+
+
+def play_privati(name):
+    stream_url, kind, err = privati.resolve(name or '')
+    if not stream_url:
+        xbmcplugin.endOfDirectory(HANDLE, succeeded=False)
+        xbmcgui.Dialog().ok(ADDON_NAME, err or 'Impossibile ottenere lo '
+                            'stream per questo canale (fonte sperimentale '
+                            'di terze parti).')
+        return
+    # hls -> ffmpegdirect forzato: i panel di terze parti da cui arrivano
+    # questi HLS spesso non consegnano i byte-range che InputStream
+    # Adaptive richiede sui segmenti ("Requested range was not
+    # delivered", es. Antena 3), ma rispondono bene a ffmpeg che
+    # scarica i segmenti interi. ts -> mime MPEG-TS: player nativo con
+    # lo User-Agent Android aggiunto col suffisso pipe.
+    hdrs = {'User-Agent': privati.UA}
+    force = 1 if kind == 'hls' else None
+    play_resolved(stream_url, mime=netutil.guess_mime(stream_url),
+                  headers=hdrs, live=True, force_engine=force)
+
+
 def play_telemadrid(cid):
     stream_url, err = telemadrid.resolve(cid or telemadrid.TELEMADRID_ID)
     if not stream_url:
@@ -517,6 +575,94 @@ def play_rtve(channel_id):
                   live=True, force_engine=force)
 
 
+def _normalize_search(text):
+    """Minuscole senza accenti ne' punteggiatura, per confrontare i nomi
+    dei canali con cio' che l'utente digita (es. 'musica' ~ 'Musica')."""
+    decomposed = unicodedata.normalize('NFKD', text or '')
+    plain = ''.join(c for c in decomposed if not unicodedata.combining(c))
+    cleaned = ''.join(c if c.isalnum() else ' ' for c in plain.lower())
+    return ' '.join(cleaned.split())
+
+
+def _collect_search_results(query):
+    """Raccoglie i canali di tutte le sezioni il cui nome contiene la
+    query (normalizzata). Ogni risultato riusa il resolver/direct della
+    sua sezione: (rank, nome, url_plugin_o_diretto, direct?, icon, plot).
+    rank 0 = il nome inizia con la query, 1 = la contiene."""
+    q = _normalize_search(query)
+    results = []
+    seen = set()
+
+    def add(name, source, params, icon=None, plot='', direct_url=None):
+        n = _normalize_search(name)
+        if not q or q not in n:
+            return
+        url = direct_url if direct_url else build_url(params)
+        key = (isinstance(direct_url, str), url)
+        if key in seen:
+            return
+        seen.add(key)
+        rank = 0 if n.startswith(q) else 1
+        label = '%s [%s]' % (name, source)
+        results.append((rank, label.lower(), label, url,
+                        direct_url is not None, icon, plot))
+
+    for ch in rtve.get_channel_list():
+        add(ch['name'], 'RTVE', {'action': 'play_rtve', 'cid': ch['id']},
+            icon=ch.get('icon'))
+    for ch in privati.get_channels():
+        add(ch['name'], 'Privati', {'action': 'play_privati', 'name': ch['name']},
+            icon=ch.get('logo'),
+            plot='Canale %s (sperimentale)' % ch.get('group', ''))
+    for ch in telemadrid.CHANNELS:
+        add(ch['name'], 'Telemadrid',
+            {'action': 'play_telemadrid', 'cid': ch['id']}, icon=ch.get('logo'))
+    for ch in tdt.get_channels():
+        if not ch.get('url') or ch['name'].startswith('Errore'):
+            continue
+        add(ch['name'], 'TDT',
+            {'action': 'play_tdt', 'name': ch['name'],
+             'group': ch.get('group') or ''},
+            icon=ch.get('icon'), plot=ch.get('group', ''))
+    for ch in pluto.get_channel_list():
+        add(ch['name'], 'Pluto TV', {'action': 'play_pluto', 'cid': ch['id']},
+            icon=ch.get('icon'))
+    for ch in plex.get_channels():
+        add(ch['name'], 'Plex', {'action': 'play_plex', 'key': ch['key']},
+            icon=ch.get('icon'))
+    for ch in samsung.get_channels():
+        add(ch['name'], 'Samsung TV', None, icon=ch.get('icon'),
+            direct_url=samsung.resolve(ch['url']))
+
+    results.sort(key=lambda r: (r[0], r[1]))
+    return results[:60]
+
+
+def show_search():
+    query = xbmcgui.Dialog().input('Cerca un canale per nome')
+    if not query or not query.strip():
+        xbmcplugin.endOfDirectory(HANDLE)
+        return
+    progress = xbmcgui.DialogProgressBG()
+    progress.create(ADDON_NAME, 'Ricerca di "%s"...' % query.strip())
+    try:
+        results = _collect_search_results(query)
+    finally:
+        progress.close()
+    if not results:
+        xbmcgui.Dialog().ok(ADDON_NAME,
+                            'Nessun canale trovato per "%s".' % query.strip())
+        xbmcplugin.endOfDirectory(HANDLE)
+        return
+    for _rank, _sort, label, url, is_direct, icon, plot in results:
+        add_video_item(
+            label, url, icon=icon, plot=plot,
+            mode='direct' if is_direct else 'resolver',
+            live=is_direct,
+        )
+    xbmcplugin.endOfDirectory(HANDLE)
+
+
 def router():
     params = dict(
         urllib.parse.parse_qsl(sys.argv[2][1:])
@@ -543,6 +689,14 @@ def router():
         play_pluto(params.get('cid'))
     elif action == 'play_telemadrid':
         play_telemadrid(params.get('cid'))
+    elif action == 'privati':
+        show_privati_groups()
+    elif action == 'privati_group':
+        show_privati_group(params.get('group'))
+    elif action == 'play_privati':
+        play_privati(params.get('name'))
+    elif action == 'search':
+        show_search()
     elif action == 'samsung':
         show_samsung_channels()
     elif action == 'plex':

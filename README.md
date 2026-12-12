@@ -26,8 +26,21 @@ Il menu principale separa **TV in diretta** (azzurro) da **on-demand** (verde):
 - **FAST Spagna (sperimentale)** (azzurro) — canali FAST gratuiti (con
   pubblicità), subset verificato ispirato a Samsung TV Plus. Lista ridotta e
   sperimentale, con disponibilità variabile.
+- **Canali privati Spagna (sperimentale)** (azzurro) — i generalisti e
+  secondari di **Atresmedia** (Antena 3, La Sexta, Neox, Nova, Mega) e
+  **Mediaset** (Telecinco, Cuatro, Boing, FDF, Energy, Divinity, Be Mad).
+  Gli stream non sono quelli ufficiali (Atresplayer/Mitele richiedono
+  account e sono geobloccati/DRM): vengono risolti a runtime da un'API
+  pubblica di terze parti (syntorq.com, come fa Vaqueflix), con verifica
+  del primo segmento e fallback automatico tra sorgenti. Sono restream
+  non ufficiali, spesso in `http://`: disponibilità variabile, uso
+  personale — vedi i limiti sotto.
 - **RTVE on-demand** (verde) — programmi RTVE (Telediario, documentari, serie)
   con sottotitoli spagnoli funzionanti.
+- **Cerca un canale** (ultima voce) — chiede un nome e cerca in tutte le
+  sezioni (RTVE, privati, Telemadrid, TDT, Pluto, Plex, Samsung); i
+  risultati sono etichettati con la sezione e si riproducono come dalla
+  voce originale. Corrispondenza senza accenti/maiuscole.
 
 ## Requisiti
 
@@ -114,6 +127,12 @@ Il token è salvato solo nelle tue impostazioni Kodi (non nello zip).
 
 ## Note tecniche e limiti
 
+- **Canali privati (sperimentale)**: gli stream sono restream di terze
+  parti ottenuti da un'API pubblica non ufficiale (syntorq.com), non gli
+  stream dei titolari. Possono non partire, cambiare host o sparire;
+  molti sono in chiaro (`http://` con credenziali nel percorso). Nessun
+  account/DRM viene aggirato. Se la fonte smette di rispondere, la voce
+  va semplicemente ignorata/rimossa.
 - **Geoblock**: alcuni contenuti spagnoli sono visibili solo da rete spagnola.
   I canali live RTVE e Pluto risolvono gli stream con gli header corretti e
   risultano riproducibili anche dall'estero; altri potrebbero non partire.
@@ -143,7 +162,8 @@ plugin.video.castellano/
         ├── pluto.py           # canali Pluto TV Spagna
         ├── plex.py            # canali Plex Spagna (token + categorie)
         ├── samsung.py         # canali FAST Spagna (sperimentale)
-        └── telemadrid.py      # dirette Telemadrid/LaOtra/Internacional (API Galgo)
+        ├── telemadrid.py      # dirette Telemadrid/LaOtra/Internacional (API Galgo)
+        └── privati.py         # canali privati Spagna (sperimentale, API syntorq/NOVA)
 ```
 
 ## Uso personale / Disclaimer

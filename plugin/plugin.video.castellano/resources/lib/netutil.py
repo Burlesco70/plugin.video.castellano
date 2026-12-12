@@ -49,9 +49,13 @@ def is_valid_url(url):
 
 
 def guess_mime(url):
-    """Deduce il mime di un flusso dall'URL (DASH se .mpd, altrimenti HLS)."""
-    u = (url or '').lower()
-    if '.mpd' in u:
+    """Deduce il mime di un flusso dall'URL: DASH se .mpd nel path,
+    MPEG-TS grezzo se il path finisce in .ts (riproduzione nativa,
+    non inputstream), altrimenti HLS."""
+    path = urlsplit(url or '').path.lower()
+    if path.endswith('.ts'):
+        return 'video/mp2t'
+    if '.mpd' in path:
         return 'application/dash+xml'
     return 'application/vnd.apple.mpegurl'
 
