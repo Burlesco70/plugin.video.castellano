@@ -94,6 +94,12 @@ def _has_adaptive():
     return xbmc.getCondVisibility('System.HasAddon(inputstream.adaptive)')
 
 
+def _has_ffmpegdirect():
+    """True se inputstream.ffmpegdirect e' installato (su alcune build
+    Android potrebbe mancare)."""
+    return xbmc.getCondVisibility('System.HasAddon(inputstream.ffmpegdirect)')
+
+
 def _playback_engine():
     """Motore di riproduzione scelto dall'utente: 0 = automatico
     (InputStream Adaptive, con fallback ffmpegdirect), 1 = forza ffmpegdirect."""
@@ -181,14 +187,19 @@ def _configure_stream_item(li, mime, headers=None, subtitles=None, live=False,
     if engine == 0 and not _has_adaptive():
         _ensure_adaptive(mime)
 
-    # usa ffmpegdirect se forzato dall'utente oppure se adaptive non c'e'
+    # usa ffmpegdirect se forzato dall'utente, se adaptive non c'e',
+    # oppure se ffmpegdirect e' l'unico disponibile (es. alcune build
+    # Android non hanno inputstream.adaptive ma hanno ffmpegdirect)
     if engine == 1 or not _has_adaptive():
-        li.setProperty('inputstream', 'inputstream.ffmpegdirect')
-        li.setProperty('inputstream.ffmpegdirect.manifest_type', file_type)
-        if live:
-            li.setProperty('inputstream.ffmpegdirect.is_realtime_stream', 'true')
-        if hs:
-            li.setProperty('inputstream.ffmpegdirect.stream_headers', hs)
+        if _has_ffmpegdirect():
+            li.setProperty('inputstream', 'inputstream.ffmpegdirect')
+            li.setProperty('inputstream.ffmpegdirect.manifest_type', file_type)
+            if live:
+                li.setProperty('inputstream.ffmpegdirect.is_realtime_stream', 'true')
+            if hs:
+                li.setProperty('inputstream.ffmpegdirect.stream_headers', hs)
+        # se neanche ffmpegdirect e' disponibile, si lascia che Kodi
+        # gestisca lo stream nativamente (senza inputstream property)
     else:
         li.setProperty('inputstream', 'inputstream.adaptive')
         # hint esplicito sul tipo di manifest (hls/mpd)
@@ -210,12 +221,15 @@ def play_resolved(stream_url, title='', mime='application/vnd.apple.mpegurl',
     Pluto, RTVE, VOD, TDT): gestisce in modo coerente mime, header, content
     lookup, motore di riproduzione (adaptive/ffmpegdirect) e sottotitoli.
     `force_engine` (0/1) forza il motore per questa sola riproduzione.
+
+    Nota: `offscreen=True` e' stato rimosso da ListItem perché su alcune
+    build Kodi per Android causa crash immediato all'avvio della riproduzione.
     """
     if not netutil.is_valid_url(stream_url):
         xbmcplugin.endOfDirectory(HANDLE, succeeded=False)
         xbmcgui.Dialog().ok(ADDON_NAME, 'URL dello stream non valido.')
         return
-    li = xbmcgui.ListItem(label=title, path=stream_url, offscreen=True)
+    li = xbmcgui.ListItem(label=title, path=stream_url)
     _configure_stream_item(li, mime, headers=headers, subtitles=subtitles,
                            live=live, force_engine=force_engine)
     xbmcplugin.setResolvedUrl(HANDLE, True, li)
@@ -231,8 +245,11 @@ def add_video_item(title, url, icon=None, fanart=None, plot='', mode='direct',
                        pretendono.
     mode='resolver' -> url e' un plugin://...: al click Kodi esegue il plugin
                        che chiama setResolvedUrl per ottenere lo stream.
+
+    Nota: `offscreen=True` e' stato rimosso da ListItem perché su alcune
+    build Kodi per Android causa crash immediato.
     """
-    li = xbmcgui.ListItem(label=title, offscreen=True)
+    li = xbmcgui.ListItem(label=title)
     info = {'title': title, 'mediatype': 'video'}
     if plot:
         info['plot'] = plot
@@ -463,12 +480,22 @@ def play_privati(name):
         # proxy di refresh: i panel con redirect auth/token chiudono la
         # riproduzione dopo ~20 s se il player riusa l'URL post-redirect;
         # il proxy rifetch l'origine a ogni refresh (token sempre fresco)
-        stream_url = privati.start_local_proxy(stream_url)
+        try:
+            stream_url = privati.start_local_proxy(stream_url)
+        except Exception:
+            # su Android il binding a 127.0.0.1 puo' essere negato:
+            # fallback allo stream originale (senza proxy di refresh)
+            pass
     elif kind == 'ts':
         # fallback .ts grezzo: i panel chiudono la connessione dopo
         # ~15-45 s; il proxy locale si riconnette da solo al live edge
         # invece di far cadere la riproduzione
-        stream_url = privati.start_local_proxy(stream_url, mode='ts')
+        try:
+            stream_url = privati.start_local_proxy(stream_url, mode='ts')
+        except Exception:
+            # su Android il binding a 127.0.0.1 puo' essere negato:
+            # fallback allo stream originale (senza riconnessione automatica)
+            pass
     play_resolved(stream_url, mime=netutil.guess_mime(stream_url),
                   headers=hdrs, live=True, force_engine=force)
 

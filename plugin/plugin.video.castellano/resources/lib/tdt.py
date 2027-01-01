@@ -8,7 +8,14 @@ import xbmcaddon
 
 import netutil
 
-ADDON = xbmcaddon.Addon()
+_ADDON = None  # inizializzato pigromente per evitare crash su Android
+              # durante il caricamento dell'add-on prima che sia registrato
+
+def _addon():
+    global _ADDON
+    if _ADDON is None:
+        _ADDON = xbmcaddon.Addon()
+    return _ADDON
 
 DEFAULT_TDT_URL = 'https://www.tdtchannels.com/lists/tv.m3u8'
 
@@ -59,7 +66,7 @@ def _clean_name(name):
 
 def get_channels(tdt_url=None):
     """Scarica e parsa la playlist TDT Channels."""
-    url = tdt_url or ADDON.getSetting('tdt_url') or DEFAULT_TDT_URL
+    url = tdt_url or _addon().getSetting('tdt_url') or DEFAULT_TDT_URL
     try:
         text = netutil.get_text(url, timeout=20, retries=2)
     except Exception as e:

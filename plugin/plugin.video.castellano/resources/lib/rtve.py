@@ -25,7 +25,14 @@ Nota importante sul geoblock:
 import requests
 import xbmcaddon
 
-ADDON = xbmcaddon.Addon()
+_ADDON = None  # inizializzato pigromente per evitare crash su Android
+               # durante il caricamento dell'add-on prima che sia registrato
+
+def _addon():
+    global _ADDON
+    if _ADDON is None:
+        _ADDON = xbmcaddon.Addon()
+    return _ADDON
 
 USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -88,7 +95,7 @@ LOGIN_URL = 'https://api.rtve.es/api/login'
 def _read_config():
     import os
     import json
-    path = os.path.join(ADDON.getAddonInfo('path'), 'config.json')
+    path = os.path.join(_addon().getAddonInfo('path'), 'config.json')
     try:
         with open(path, 'r', encoding='utf-8') as f:
             return json.load(f)
